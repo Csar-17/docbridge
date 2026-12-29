@@ -1,0 +1,12 @@
+target/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.tmp_*
+*.pdf
+*.docx
+*.pptx
+*.xlsx
+*_reporte.txt
