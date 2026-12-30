@@ -22,6 +22,12 @@ pub fn exe_dir() -> Option<PathBuf> {
 }
 
 pub fn config_file_path() -> PathBuf {
+    if let Some(local) = exe_dir()
+        .map(|dir| dir.join("docbridge_config.json"))
+        .filter(|p| p.is_file())
+    {
+        return local;
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("docbridge").join("config.json");
     }
@@ -47,8 +53,7 @@ pub fn save_config(config: &UserConfig) -> Result<PathBuf, String> {
     }
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Error serializando configuración: {e}"))?;
-    fs::write(&path, json)
-        .map_err(|e| format!("No se pudo guardar {}: {e}", path.display()))?;
+    fs::write(&path, json).map_err(|e| format!("No se pudo guardar {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -74,10 +79,21 @@ pub fn detect_python(saved: Option<&Path>) -> (Option<PathBuf>, PathSource) {
         if candidate.is_file() {
             return (Some(candidate), PathSource::PortableExeVenv);
         }
+        let candidate = dir.join("python").join("python.exe");
+        if candidate.is_file() {
+            return (Some(candidate), PathSource::PortablePython);
+        }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
         let candidate = cwd.join(".venv").join("Scripts").join("python.exe");
+        if candidate.is_file() {
+            return (Some(candidate), PathSource::WorkingDirVenv);
+        }
+    }
+
+    if let Some(dir) = project_dir() {
+        let candidate = dir.join(".venv/Scripts/python.exe");
         if candidate.is_file() {
             return (Some(candidate), PathSource::WorkingDirVenv);
         }
@@ -114,12 +130,23 @@ pub fn detect_engine(saved: Option<&Path>) -> (Option<PathBuf>, PathSource) {
         }
     }
 
-    let workspace = PathBuf::from(WORKSPACE_ENGINE);
+    let workspace = project_dir()
+        .map(|dir| dir.join("engine/docbridge_engine.py"))
+        .unwrap_or_else(|| PathBuf::from(WORKSPACE_ENGINE));
     if workspace.is_file() {
         return (Some(workspace), PathSource::WorkspaceEngine);
     }
 
     (None, PathSource::NotFound)
+}
+
+fn project_dir() -> Option<PathBuf> {
+    let dir = exe_dir()?;
+    let target = dir.parent()?;
+    if target.file_name()? != "target" {
+        return None;
+    }
+    Some(target.parent()?.to_path_buf())
 }
 
 fn find_python_in_path() -> Option<PathBuf> {
@@ -179,6 +206,7 @@ mod tests {
     #[test]
     fn user_config_roundtrip_json() {
         let cfg = UserConfig {
+            presets: Default::default(),
             python_path: Some(PathBuf::from(r"C:\Python312\python.exe")),
             engine_path: Some(PathBuf::from(r"E:\docbridge\engine\docbridge_engine.py")),
         };

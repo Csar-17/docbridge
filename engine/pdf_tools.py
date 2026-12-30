@@ -8,18 +8,18 @@ import tempfile
 from pathlib import Path
 
 import pymupdf
-from PIL import Image
+from runtime import progress, warning
 
 
 def parsear_rangos(espec: str, total: int) -> list[int]:
     """Convierte '1-3,5,8-10' (1-based) a índices 0-based validados."""
-    if not espec or espec.strip().lower() == "all":
+    if not espec.strip() or espec.strip().lower() == "all":
         return list(range(total))
     indices: list[int] = []
     for parte in espec.split(","):
         parte = parte.strip()
-        if not parte:
-            continue
+        if not re.fullmatch(r"(?:[0-9]+(?:\s*-\s*[0-9]*)?|-[0-9]+)", parte):
+            raise ValueError(f"Rango inválido ({parte}). Usa 1-3, 5, 8-10.")
         if "-" in parte:
             a_s, b_s = parte.split("-", 1)
             a = int(a_s.strip()) if a_s.strip() else 1
@@ -129,11 +129,20 @@ def cmd_merge(args) -> dict:
     out = pymupdf.open()
     paginas_total = 0
     try:
-        for ruta in args.archivos:
+        ranges = args.rangos or ["all"] * len(args.archivos)
+        if len(ranges) != len(args.archivos):
+            raise ValueError("Indica un rango por PDF o deja todos vacíos.")
+        for i, ruta in enumerate(args.archivos):
             p = Path(ruta).expanduser().resolve()
             with pymupdf.open(str(p)) as src:
+                if src.needs_pass:
+                    raise ValueError(f"Desbloquea primero {p.name}.")
+                pages = parsear_rangos(ranges[i], len(src))
+                if pages != list(range(len(src))):
+                    src.select(pages)
                 out.insert_pdf(src)
-                paginas_total += len(src)
+                paginas_total += len(pages)
+            progress(i + 1, len(args.archivos), "PDF incorporado", p)
         guardar_seguro(out, salida, garbage=3, deflate=True)
     finally:
         out.close()
@@ -154,26 +163,26 @@ def cmd_split(args) -> dict:
 
     with pymupdf.open(str(pdf_path)) as doc:
         indices = parsear_rangos(args.paginas, len(doc))
-        if args.por_pagina:
+        size = 1 if args.por_pagina else args.cada
+        if size < 0:
+            raise ValueError("El número de páginas por bloque debe ser positivo.")
+        if size:
             salida.mkdir(parents=True, exist_ok=True)
-            for idx in indices:
-                dest = salida / f"{pdf_path.stem}_pag_{idx + 1:03d}.pdf"
-                nuevo = pymupdf.open()
-                try:
-                    nuevo.insert_pdf(doc, from_page=idx, to_page=idx)
-                    guardar_seguro(nuevo, dest, garbage=3, deflate=True)
-                finally:
-                    nuevo.close()
-                creados.append(str(dest))
-        else:
-            nuevo = pymupdf.open()
-            try:
-                for idx in indices:
-                    nuevo.insert_pdf(doc, from_page=idx, to_page=idx)
-                guardar_seguro(nuevo, salida, garbage=3, deflate=True)
-            finally:
-                nuevo.close()
-            creados.append(str(salida))
+        step = size or len(indices)
+        for start in range(0, len(indices), step):
+            group = indices[start:start + step]
+            dest = salida
+            if size:
+                prefix = getattr(args, "prefix", pdf_path.stem)
+                dest = salida / f"{prefix}_pag_{group[0] + 1:03d}.pdf"
+                if dest.exists():
+                    dest = dest.with_stem(f"{dest.stem}_{start + 1}")
+            with pymupdf.open() as nuevo:
+                for offset, idx in enumerate(group, start + 1):
+                    nuevo.insert_pdf(doc, from_page=idx, to_page=idx, final=offset == start + len(group))
+                    progress(offset, len(indices), "Extrayendo páginas")
+                guardar_seguro(nuevo, dest, garbage=3, deflate=True)
+            creados.append(str(dest))
 
     return {
         "ok": True,
@@ -181,6 +190,52 @@ def cmd_split(args) -> dict:
         "paginas_extraidas": len(indices),
         "salidas": creados,
     }
+
+
+def cmd_edit(args) -> dict:
+    with pymupdf.open(args.pdf) as doc:
+        if args.cmd == "clean":
+            doc.set_metadata({})
+            doc.del_xml_metadata()
+        else:
+            indices = parsear_rangos(args.paginas, len(doc))
+            if args.cmd == "delete":
+                removed = set(indices)
+                indices = [n for n in range(len(doc)) if n not in removed]
+                if not indices:
+                    raise ValueError("Debe quedar al menos una página.")
+            elif sorted(indices) != list(range(len(doc))):
+                raise ValueError("Para reordenar, incluye todas las páginas exactamente una vez.")
+            doc.select(indices)
+        progress(1, 2, "Guardando el PDF")
+        guardar_seguro(doc, Path(args.salida), garbage=4, deflate=True)
+    return dict(ok=True, operacion=args.cmd, salida=str(args.salida))
+
+
+def extract_text(path, output, pages):
+    with pymupdf.open(path) as doc, output.open("w", encoding="utf-8") as dest:
+        indices = parsear_rangos(pages, len(doc))
+        found = False
+        for i, idx in enumerate(indices, 1):
+            page = doc[idx]
+            if output.suffix == ".md":
+                dest.write(f"## Página {idx + 1}\n\n")
+                blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES, sort=True)["blocks"]
+                for block in blocks:
+                    for line in block.get("lines", []):
+                        text = "".join(span["text"] for span in line["spans"]).strip()
+                        if text:
+                            found = True
+                            heading = max(span["size"] for span in line["spans"]) >= 16
+                            dest.write(("### " if heading else "") + text + "\n")
+                    dest.write("\n")
+            else:
+                text = page.get_text("text", sort=True).strip()
+                found |= bool(text)
+                dest.write(text + "\n\n")
+            progress(i, len(indices), "Extrayendo texto")
+        if not found:
+            warning("No hay texto seleccionable. Prueba el reconocimiento OCR.")
 
 
 def cmd_replace(args) -> dict:
@@ -214,7 +269,8 @@ def cmd_rotate(args) -> dict:
     salida = Path(args.salida).expanduser().resolve()
     with pymupdf.open(str(pdf_path)) as doc:
         indices = parsear_rangos(args.paginas, len(doc))
-        for idx in indices:
+        for i, idx in enumerate(dict.fromkeys(indices)):
+            progress(i, len(indices), "Procesando páginas")
             page = doc[idx]
             page.set_rotation((page.rotation + args.grados) % 360)
         guardar_seguro(doc, salida, garbage=3, deflate=True)
@@ -234,12 +290,21 @@ def cmd_compress(args) -> dict:
     imgs_recomp = 0
 
     with pymupdf.open(str(pdf_path)) as doc:
-        if args.modo == "balanced":
-            max_px = int(args.max_px)
-            calidad = int(args.calidad)
+        Image = None
+        if args.modo not in ("lossless", "suave"):
+            try:
+                from PIL import Image
+            except ImportError:
+                warning("Instala Pillow para recomprimir imágenes. Solo se optimizarán los streams.")
+        if Image is not None:
+            max_px = args.max_px or (1100 if args.modo == "fuerte" else 1600)
+            calidad = args.calidad or (54 if args.modo == "fuerte" else 78)
+            if not 1 <= calidad <= 100 or max_px < 1:
+                raise ValueError("Calidad o resolución no válida.")
             xrefs_procesados: set[int] = set()
 
-            for page in doc:
+            for i, page in enumerate(doc):
+                progress(i, len(doc), "Optimizando imágenes")
                 for img_tuple in page.get_images(full=True):
                     xref = int(img_tuple[0])
                     smask = int(img_tuple[1])
@@ -297,22 +362,10 @@ def cmd_compress(args) -> dict:
 
 
 def _firma_a_png_transparente(firma_path: Path, umbral: int = 215) -> bytes:
+    from PIL import Image, ImageChops
     im = Image.open(firma_path).convert("RGBA")
-    px = im.getdata()
-    nuevos = []
-    for r, g, b, a in px:
-        if a == 0:
-            nuevos.append((r, g, b, 0))
-            continue
-        lum = int(0.299 * r + 0.587 * g + 0.114 * b)
-        if lum >= umbral:
-            nuevos.append((255, 255, 255, 0))
-        elif lum >= umbral - 35:
-            alpha = int(round(((umbral - lum) / 35.0) * a))
-            nuevos.append((r, g, b, max(0, min(255, alpha))))
-        else:
-            nuevos.append((r, g, b, a))
-    im.putdata(nuevos)
+    mask = im.convert("L").point(lambda value: max(0, min(255, (umbral - value) * 255 / 35)))
+    im.putalpha(ImageChops.multiply(im.getchannel("A"), mask))
     bbox = im.getbbox()
     if bbox:
         im = im.crop(bbox)
@@ -326,6 +379,7 @@ def cmd_stamp_sign(args) -> dict:
     firma_path = Path(args.firma).expanduser().resolve()
     salida = Path(args.salida).expanduser().resolve()
 
+    from PIL import Image
     if args.quitar_fondo:
         img_bytes = _firma_a_png_transparente(firma_path, umbral=args.umbral)
     else:
@@ -336,7 +390,8 @@ def cmd_stamp_sign(args) -> dict:
 
     with pymupdf.open(str(pdf_path)) as doc:
         indices = parsear_rangos(args.paginas, len(doc))
-        for idx in indices:
+        for i, idx in enumerate(dict.fromkeys(indices)):
+            progress(i, len(indices), "Procesando páginas")
             page = doc[idx]
             pw, ph = float(page.rect.width), float(page.rect.height)
             w = pw * float(args.ancho_pct)
@@ -365,10 +420,11 @@ def cmd_watermark(args) -> dict:
     salida = Path(args.salida).expanduser().resolve()
     with pymupdf.open(str(pdf_path)) as doc:
         indices = parsear_rangos(args.paginas, len(doc))
-        for idx in indices:
+        for i, idx in enumerate(dict.fromkeys(indices)):
+            progress(i, len(indices), "Procesando páginas")
             page = doc[idx]
             r = page.rect
-            centro = pymupdf.Point(r.width / 2.0, r.height / 2.0)
+            centro = pymupdf.Point(r.width / 2.0, r.height / 2.0) * page.derotation_matrix
             fs = float(args.tamano)
             tw = pymupdf.get_text_length(args.texto, fontname="helv", fontsize=fs)
             punto = pymupdf.Point(centro.x - tw / 2.0, centro.y + fs / 3.0)
@@ -379,7 +435,7 @@ def cmd_watermark(args) -> dict:
                 fontsize=fs,
                 color=(0.5, 0.5, 0.5),
                 fill_opacity=float(args.opacidad),
-                morph=(centro, pymupdf.Matrix(float(args.angulo))),
+                morph=(centro, pymupdf.Matrix(float(args.angulo) + page.rotation)),
                 overlay=True,
             )
         guardar_seguro(doc, salida, garbage=3, deflate=True)
@@ -395,22 +451,28 @@ def cmd_page_numbers(args) -> dict:
     with pymupdf.open(str(pdf_path)) as doc:
         total = len(doc)
         for idx, page in enumerate(doc):
+            progress(idx, total, "Numerando páginas")
             num = idx + 1
             if num < args.desde:
                 continue
             r = page.rect
             margen = 28.0
-            rect = pymupdf.Rect(margen, r.height - 32.0, r.width - margen, r.height - 10.0)
+            rect = pymupdf.Rect(margen, r.height - 12 - 1.6 * args.tamano, r.width - margen, r.height - 10)
+            if re.search(r"[{}]", args.formato.replace("{n}", "").replace("{total}", "")):
+                raise ValueError("Usa {n} para el número de página y {total} para el total.")
             etiqueta = args.formato.format(n=num, total=total)
-            page.insert_textbox(
-                rect,
+            free = page.insert_textbox(
+                rect * page.derotation_matrix,
                 etiqueta,
+                rotate=page.rotation,
                 fontname="helv",
                 fontsize=float(args.tamano),
                 color=(0.25, 0.25, 0.25),
                 align=align,
                 overlay=True,
             )
+            if free < 0:
+                raise ValueError(f"La numeración no cabe en la página {num}. Reduce el tamaño o el texto.")
         guardar_seguro(doc, salida, garbage=3, deflate=True)
     return {"ok": True, "operacion": "page-numbers", "paginas": total, "salida": str(salida)}
 
@@ -418,6 +480,8 @@ def cmd_page_numbers(args) -> dict:
 def cmd_protect(args) -> dict:
     pdf_path = Path(args.pdf).expanduser().resolve()
     salida = Path(args.salida).expanduser().resolve()
+    if not args.password or any(len(s.encode("utf-8")) > 40 for s in (args.password, args.owner_password or "")):
+        raise ValueError("Indica una contraseña de 1 a 40 bytes UTF-8.")
     owner_pw = args.owner_password or args.password
     perms = int(
         pymupdf.PDF_PERM_ACCESSIBILITY
@@ -453,7 +517,10 @@ def cmd_redact(args) -> dict:
     total_zonas = 0
 
     with pymupdf.open(str(pdf_path)) as doc:
-        for page in doc:
+        if not terminos:
+            raise ValueError("Especifica al menos un término para censurar.")
+        for i, page in enumerate(doc):
+            progress(i, len(doc), "Censurando texto")
             for term in terminos:
                 for rect in page.search_for(term):
                     page.add_redact_annot(rect, fill=(0, 0, 0))
@@ -489,7 +556,9 @@ def cmd_to_images(args) -> dict:
         for idx in indices:
             pix = doc[idx].get_pixmap(dpi=int(args.dpi), alpha=False)
             dest = carpeta / f"{pdf_path.stem}_pag_{idx + 1:03d}.{ext}"
-            if ext in ("jpg", "jpeg"):
+            if ext == "webp":
+                pix.pil_save(str(dest), format="WEBP", quality=92)
+            elif ext in ("jpg", "jpeg"):
                 pix.pil_save(str(dest), format="JPEG", quality=92)
             else:
                 pix.save(str(dest))
@@ -499,22 +568,12 @@ def cmd_to_images(args) -> dict:
 
 def cmd_from_images(args) -> dict:
     salida = Path(args.salida).expanduser().resolve()
-    out = pymupdf.open()
-    try:
-        for ruta in args.imagenes:
-            img_path = Path(ruta).expanduser().resolve()
-            im = Image.open(img_path)
-            w_pt = im.width * 72.0 / 96.0
-            h_pt = im.height * 72.0 / 96.0
-            page = out.new_page(width=w_pt, height=h_pt)
-            page.insert_image(page.rect, filename=str(img_path))
-        guardar_seguro(out, salida, garbage=3, deflate=True)
-    finally:
-        out.close()
+    from image_ops import images_pdf
+    count = images_pdf([Path(img) for img in args.imagenes], salida, vars(args))
     return {
         "ok": True,
         "operacion": "from-images",
-        "paginas": len(args.imagenes),
+        "paginas": count,
         "salida": str(salida),
         "tamano_bytes": salida.stat().st_size,
     }
@@ -532,6 +591,7 @@ def construir_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("merge", help="Une varios PDFs en orden.")
     p.add_argument("-o", "--salida", required=True)
     p.add_argument("archivos", nargs="+")
+    p.add_argument("--rangos", action="append")
     p.set_defaults(func=cmd_merge)
 
     p = sub.add_parser("split", help="Extrae rangos de páginas (ej. 1-3,5,8-10).")
@@ -539,7 +599,16 @@ def construir_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--paginas", default="all")
     p.add_argument("-o", "--salida", required=True)
     p.add_argument("--por-pagina", action="store_true")
+    p.add_argument("--cada", type=int, default=0)
     p.set_defaults(func=cmd_split)
+
+    for operation in ("delete", "reorder", "clean"):
+        p = sub.add_parser(operation)
+        p.add_argument("pdf")
+        if operation != "clean":
+            p.add_argument("-p", "--paginas", required=True)
+        p.add_argument("-o", "--salida", required=True)
+        p.set_defaults(func=cmd_edit)
 
     p = sub.add_parser("replace", help="Reemplaza una hoja puntual por la de otro PDF.")
     p.add_argument("base")
@@ -559,9 +628,9 @@ def construir_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("compress", help="Comprime PDF sin rasterizar texto.")
     p.add_argument("pdf")
     p.add_argument("-o", "--salida", required=True)
-    p.add_argument("--modo", choices=("lossless", "balanced"), default="balanced")
-    p.add_argument("--max-px", type=int, default=1600)
-    p.add_argument("--calidad", type=int, default=78)
+    p.add_argument("--modo", choices=("lossless", "balanced", "suave", "equilibrado", "fuerte"), default="balanced")
+    p.add_argument("--max-px", type=int)
+    p.add_argument("--calidad", type=int)
     p.add_argument("--limpiar-meta", action="store_true")
     p.set_defaults(func=cmd_compress)
 
@@ -620,13 +689,16 @@ def construir_parser() -> argparse.ArgumentParser:
     p.add_argument("pdf")
     p.add_argument("-o", "--salida", required=True)
     p.add_argument("-p", "--paginas", default="all")
-    p.add_argument("--formato", choices=("png", "jpg"), default="png")
+    p.add_argument("--formato", choices=("png", "jpg", "webp"), default="png")
     p.add_argument("--dpi", type=int, default=150)
     p.set_defaults(func=cmd_to_images)
 
     p = sub.add_parser("from-images", help="Combina imágenes PNG/JPG en un solo PDF.")
     p.add_argument("-o", "--salida", required=True)
     p.add_argument("imagenes", nargs="+")
+    p.add_argument("--paper", default="auto")
+    p.add_argument("--orientation", default="auto")
+    p.add_argument("--margin", type=float, default=0)
     p.set_defaults(func=cmd_from_images)
 
     return parser

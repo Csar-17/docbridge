@@ -1,0 +1,4 @@
+-r requirements.txt
+pdf2docx>=0.5.8
+pywin32>=306; sys_platform == "win32"
+# OCR usa directamente tesseract.exe, sin requerir pandas ni un adaptador Python.

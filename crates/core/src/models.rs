@@ -11,12 +11,51 @@ pub struct UserConfig {
     pub python_path: Option<PathBuf>,
     #[serde(default)]
     pub engine_path: Option<PathBuf>,
+    #[serde(default)]
+    pub presets: Presets,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Presets {
+    pub output_dir: String,
+    pub profile: String,
+    pub dpi: u32,
+    pub quality: u8,
+    pub max_width: u32,
+    pub strip_exif: bool,
+    pub paper: String,
+    pub orientation: String,
+    pub margin: u32,
+    pub delimiter: String,
+    pub language: String,
+    pub backend: String,
+}
+
+impl Default for Presets {
+    fn default() -> Self {
+        Self {
+            output_dir: String::new(),
+            profile: "equilibrado".into(),
+            dpi: 150,
+            quality: 88,
+            max_width: 0,
+            strip_exif: true,
+            paper: "auto".into(),
+            orientation: "auto".into(),
+            margin: 0,
+            delimiter: ",".into(),
+            language: "spa".into(),
+            backend: "auto".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathSource {
     Saved,
     PortableExeVenv,
+    PortablePython,
     WorkingDirVenv,
     LegacyTestVenv,
     SystemPath,
@@ -31,12 +70,13 @@ impl PathSource {
         match self {
             Self::Saved => "Configurada por el usuario",
             Self::PortableExeVenv => "Entorno .venv junto al ejecutable",
+            Self::PortablePython => "Python portable junto al ejecutable",
             Self::WorkingDirVenv => "Entorno .venv en carpeta actual",
             Self::LegacyTestVenv => "Entorno .venv en E:\\proyectos-test\\pdfbridge",
             Self::SystemPath => "Python del PATH del sistema",
             Self::PortableExeEngine => "Motor junto al ejecutable",
             Self::WorkingDirEngine => "Motor en carpeta actual",
-            Self::WorkspaceEngine => "Motor en E:\\proyectos-rust\\docbridge\\engine",
+            Self::WorkspaceEngine => "Motor del proyecto",
             Self::NotFound => "No encontrado",
         }
     }

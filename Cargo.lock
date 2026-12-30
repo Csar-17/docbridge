@@ -555,6 +555,7 @@ dependencies = [
  "docbridge-core",
  "eframe",
  "rfd",
+ "serde_json",
 ]
 
 [[package]]
@@ -563,6 +564,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

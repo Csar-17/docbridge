@@ -51,7 +51,7 @@ def detectar_motores() -> dict[str, object]:
         import pythoncom  # noqa: F401
 
         tiene_pywin32 = True
-    except ImportError:
+    except (ImportError, OSError):
         tiene_pywin32 = False
 
     soffice = buscar_libreoffice()
@@ -67,6 +67,7 @@ def detectar_motores() -> dict[str, object]:
 def _convertir_con_office_com(entrada: Path, salida: Path) -> str:
     import pythoncom
     import win32com.client
+    import win32process
 
     ext = entrada.suffix.lower()
     in_str = str(entrada.resolve())
@@ -76,18 +77,39 @@ def _convertir_con_office_com(entrada: Path, salida: Path) -> str:
     pythoncom.CoInitialize()
     app = None
     doc = None
+    guard = None
+    previous = set(win32process.EnumProcesses())
     try:
         if ext in EXT_WORD:
             app = win32com.client.DispatchEx("Word.Application")
             app.Visible = False
             app.DisplayAlerts = 0
-            doc = app.Documents.Open(in_str, ReadOnly=True, ConfirmConversions=False)
-            doc.ExportAsFixedFormat(OutputFileName=out_str, ExportFormat=17)
+            app.AutomationSecurity = 3
+            doc = app.Documents.Open(in_str, ReadOnly=True, ConfirmConversions=False, AddToRecentFiles=False)
+            guard = _guardar_instancia(app.ActiveWindow.Hwnd, previous)
+            if salida.suffix.lower() == ".docx":
+                doc.SaveAs2(out_str, FileFormat=16, AddToRecentFiles=False)
+            elif salida.suffix.lower() == ".txt":
+                # Algunas versiones de Word ignoran Encoding y guardan en UTF-16.
+                text = doc.Content.Text.replace("\r\x07", "\t").replace("\r", "\n")
+                salida.write_text(text, encoding="utf-8")
+            else:
+                doc.ExportAsFixedFormat(OutputFileName=out_str, ExportFormat=17)
             return "office_com:word"
 
         if ext in EXT_PPT:
             app = win32com.client.DispatchEx("PowerPoint.Application")
+            if app.Presentations.Count:
+                app = None
+                raise RuntimeError("Hay presentaciones abiertas. Usa LibreOffice o cierra PowerPoint primero.")
+            app.AutomationSecurity = 3
             doc = app.Presentations.Open(in_str, ReadOnly=True, Untitled=False, WithWindow=False)
+            # PowerPoint sin ventana no expone HWND en todas las versiones.
+            try:
+                guard = _guardar_instancia(app.HWND, previous)
+            except (AttributeError, TypeError, pythoncom.com_error):
+                # Nunca deducir el PID por el nombre de un proceso del usuario.
+                guard = None
             doc.SaveAs(out_str, 32)
             return "office_com:powerpoint"
 
@@ -95,7 +117,9 @@ def _convertir_con_office_com(entrada: Path, salida: Path) -> str:
             app = win32com.client.DispatchEx("Excel.Application")
             app.Visible = False
             app.DisplayAlerts = False
-            doc = app.Workbooks.Open(in_str, ReadOnly=True)
+            app.AutomationSecurity = 3
+            guard = _guardar_instancia(app.Hwnd, previous)
+            doc = app.Workbooks.Open(in_str, ReadOnly=True, UpdateLinks=0)
             doc.ExportAsFixedFormat(0, out_str)
             return "office_com:excel"
 
@@ -111,24 +135,57 @@ def _convertir_con_office_com(entrada: Path, salida: Path) -> str:
                 pass
         if app is not None:
             try:
-                app.Quit()
+                if ext not in EXT_PPT or not app.Presentations.Count:
+                    app.Quit()
             except Exception:
                 pass
+        if guard is not None:
+            guard.Close()
         pythoncom.CoUninitialize()
+
+
+def _guardar_instancia(hwnd, previous):
+    """Los servidores COM nuevos no heredan el Job Object de Python."""
+    import uuid
+    import win32api
+    import win32con
+    import win32job
+    import win32process
+
+    if callable(hwnd):
+        hwnd = hwnd()
+    if not hwnd:
+        return None
+    _, pid = win32process.GetWindowThreadProcessId(int(hwnd))
+    if not pid or pid in previous:
+        return None
+    handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, pid)
+    try:
+        group = win32job.CreateJobObject(None, "DocBridge-" + uuid.uuid4().hex)
+        key = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(group, key)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(group, key, limits)
+        win32job.AssignProcessToJobObject(group, handle)
+        return group
+    finally:
+        handle.Close()
 
 
 def _convertir_con_libreoffice(entrada: Path, salida: Path, soffice: str) -> str:
     salida.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="docbridge_lo_") as tmp:
         tmp_dir = Path(tmp)
+        target = salida.suffix.lower()[1:]
         cmd = [
             soffice,
+            "-env:UserInstallation=" + (tmp_dir / "profile").as_uri(),
             "--headless",
             "--nologo",
             "--nodefault",
             "--nofirststartwizard",
             "--convert-to",
-            "pdf",
+            "txt:Text (encoded):UTF8" if target == "txt" else target,
             "--outdir",
             str(tmp_dir),
             str(entrada.resolve()),
@@ -142,12 +199,9 @@ def _convertir_con_libreoffice(entrada: Path, salida: Path, soffice: str) -> str
         )
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "LibreOffice devolvió error.")
-        generado = tmp_dir / f"{entrada.stem}.pdf"
+        generado = tmp_dir / f"{entrada.stem}.{target}"
         if not generado.is_file():
-            pdfs = list(tmp_dir.glob("*.pdf"))
-            if not pdfs:
-                raise RuntimeError("LibreOffice terminó sin generar ningún PDF.")
-            generado = pdfs[0]
+            raise RuntimeError(f"LibreOffice terminó sin generar un archivo {target}.")
         shutil.move(str(generado), str(salida))
     return "libreoffice"
 
@@ -190,7 +244,7 @@ def convertir_office_a_pdf(
 
     if usado is None:
         detalle = " | ".join(errores) if errores else "No se encontró Office COM ni LibreOffice."
-        raise RuntimeError(f"No se pudo convertir {entrada.name} a PDF. {detalle}")
+        raise RuntimeError(f"No se pudo convertir {entrada.name} a {salida.suffix}. {detalle}")
 
     return {
         "ok": True,

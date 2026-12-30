@@ -13,10 +13,10 @@ use serde::de::DeserializeOwned;
 use crate::models::{
     ConvertReportResult, HealthReport, OfficeToPdfRequest, OfficeToPdfResult, PdfBasicOutputResult,
     PdfCompressRequest, PdfCompressResult, PdfFromImagesRequest, PdfFromImagesResult,
-    PdfInspectResult, PdfMergeRequest, PdfMergeResult, PdfPageNumbersRequest,
-    PdfPagesOutputResult, PdfProtectRequest, PdfProtectResult, PdfRedactRequest, PdfRedactResult,
-    PdfReplaceRequest, PdfReplaceResult, PdfRotateRequest, PdfRotateResult, PdfSplitRequest,
-    PdfSplitResult, PdfStampSignRequest, PdfStampSignResult, PdfToDocxRequest, PdfToImagesRequest,
+    PdfInspectResult, PdfMergeRequest, PdfMergeResult, PdfPageNumbersRequest, PdfPagesOutputResult,
+    PdfProtectRequest, PdfProtectResult, PdfRedactRequest, PdfRedactResult, PdfReplaceRequest,
+    PdfReplaceResult, PdfRotateRequest, PdfRotateResult, PdfSplitRequest, PdfSplitResult,
+    PdfStampSignRequest, PdfStampSignResult, PdfToDocxRequest, PdfToImagesRequest,
     PdfToImagesResult, PdfToPptxRequest, PdfToXlsxRequest, PdfToXlsxResult, PdfUnlockRequest,
     PdfWatermarkRequest,
 };
@@ -73,11 +73,28 @@ impl EngineRunner {
         self.run_typed(&[OsString::from("health")])
     }
 
+    pub fn capabilities(&self) -> Result<EngineOutput<crate::Capabilities>, EngineError> {
+        self.run_typed(&[OsString::from("capabilities")])
+    }
+
+    pub fn inspect(&self, files: &[PathBuf]) -> Result<Vec<crate::FileInfo>, EngineError> {
+        #[derive(serde::Deserialize)]
+        struct Report {
+            files: Vec<crate::FileInfo>,
+        }
+        let input = serde_json::to_vec(files).map_err(|e| EngineError::new(e.to_string()))?;
+        self.run_input::<Report>(&["inspect".into()], Some(input))
+            .map(|r| r.data.files)
+    }
+
     pub fn pdf_to_docx(
         &self,
         req: &PdfToDocxRequest,
     ) -> Result<EngineOutput<ConvertReportResult>, EngineError> {
-        let mut args = vec![OsString::from("pdf-to-docx"), req.pdf.as_os_str().to_os_string()];
+        let mut args = vec![
+            OsString::from("pdf-to-docx"),
+            req.pdf.as_os_str().to_os_string(),
+        ];
         if let Some(out) = &req.salida {
             args.push(out.as_os_str().to_os_string());
         }
@@ -94,7 +111,10 @@ impl EngineRunner {
         &self,
         req: &PdfToPptxRequest,
     ) -> Result<EngineOutput<ConvertReportResult>, EngineError> {
-        let mut args = vec![OsString::from("pdf-to-pptx"), req.pdf.as_os_str().to_os_string()];
+        let mut args = vec![
+            OsString::from("pdf-to-pptx"),
+            req.pdf.as_os_str().to_os_string(),
+        ];
         if let Some(out) = &req.salida {
             args.push(out.as_os_str().to_os_string());
         }
@@ -108,7 +128,10 @@ impl EngineRunner {
         &self,
         req: &PdfToXlsxRequest,
     ) -> Result<EngineOutput<PdfToXlsxResult>, EngineError> {
-        let mut args = vec![OsString::from("pdf-to-xlsx"), req.pdf.as_os_str().to_os_string()];
+        let mut args = vec![
+            OsString::from("pdf-to-xlsx"),
+            req.pdf.as_os_str().to_os_string(),
+        ];
         if let Some(out) = &req.salida {
             args.push(out.as_os_str().to_os_string());
         }
@@ -312,33 +335,33 @@ impl EngineRunner {
         &self,
         req: &PdfProtectRequest,
     ) -> Result<EngineOutput<PdfProtectResult>, EngineError> {
-        let mut args = vec![
-            OsString::from("pdf"),
-            OsString::from("protect"),
-            req.pdf.as_os_str().to_os_string(),
-            OsString::from(format!("--password={}", req.password)),
-            OsString::from("-o"),
-            req.salida.as_os_str().to_os_string(),
+        let args = [
+            "pdf".into(),
+            "protect".into(),
+            req.pdf.clone().into_os_string(),
+            "-o".into(),
+            req.salida.clone().into_os_string(),
+            "--password-stdin".into(),
         ];
-        if let Some(owner) = req.owner_password.as_ref().filter(|s| !s.is_empty()) {
-            args.push(OsString::from(format!("--owner-password={owner}")));
-        }
-        self.run_typed(&args)
+        let input =
+            serde_json::json!({"password":req.password, "owner_password":req.owner_password});
+        self.run_input(&args, Some(input.to_string().into_bytes()))
     }
 
     pub fn pdf_unlock(
         &self,
         req: &PdfUnlockRequest,
     ) -> Result<EngineOutput<PdfBasicOutputResult>, EngineError> {
-        let args = vec![
-            OsString::from("pdf"),
-            OsString::from("unlock"),
-            req.pdf.as_os_str().to_os_string(),
-            OsString::from(format!("--password={}", req.password)),
-            OsString::from("-o"),
-            req.salida.as_os_str().to_os_string(),
+        let args = [
+            "pdf".into(),
+            "unlock".into(),
+            req.pdf.clone().into_os_string(),
+            "-o".into(),
+            req.salida.clone().into_os_string(),
+            "--password-stdin".into(),
         ];
-        self.run_typed(&args)
+        let input = serde_json::json!({"password":req.password});
+        self.run_input(&args, Some(input.to_string().into_bytes()))
     }
 
     pub fn pdf_redact(
@@ -402,6 +425,16 @@ impl EngineRunner {
         &self,
         args: &[OsString],
     ) -> Result<EngineOutput<T>, EngineError> {
+        self.run_input(args, None)
+    }
+
+    fn run_input<T: DeserializeOwned>(
+        &self,
+        args: &[OsString],
+        input: Option<Vec<u8>>,
+    ) -> Result<EngineOutput<T>, EngineError> {
+        use std::io::Write;
+        use std::process::Stdio;
         if !self.python_path.is_file() {
             return Err(EngineError::new(format!(
                 "No se encontró el ejecutable de Python en '{}'.",
@@ -428,19 +461,35 @@ impl EngineRunner {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let output = cmd.output().map_err(|e| {
-            EngineError::new(format!(
-                "No se pudo iniciar Python ({}): {e}",
-                self.python_path.display()
-            ))
-        })?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                EngineError::new(format!(
+                    "No se pudo iniciar Python ({}): {e}",
+                    self.python_path.display()
+                ))
+            })?;
 
+        if let Some(data) = input {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&data);
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| EngineError::new(e.to_string()))?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let exit_code = output.status.code();
 
         if let Some(json_val) = extract_last_json_object(&stdout) {
-            let is_ok = json_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_ok = json_val
+                .get("ok")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if !is_ok {
                 let err_msg = json_val
                     .get("error")
@@ -448,7 +497,9 @@ impl EngineRunner {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
-                    .unwrap_or_else(|| "El motor Python devolvió un error sin detalle.".to_string());
+                    .unwrap_or_else(|| {
+                        "El motor Python devolvió un error sin detalle.".to_string()
+                    });
 
                 return Err(EngineError {
                     message: err_msg,
@@ -535,12 +586,25 @@ pub fn open_file(path: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.creation_flags(CREATE_NO_WINDOW)
-            .raw_arg(format!("/C start \"\" \"{}\"", path.display()));
-        cmd.spawn()
-            .map_err(|e| format!("No se pudo abrir '{}': {e}", path.display()))?;
-        return Ok(());
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: cadena UTF-16 terminada en cero y válida durante la llamada.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                null(),
+                name.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(format!("No se pudo abrir {}.", path.display()));
+        }
+        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -565,7 +629,12 @@ pub fn open_containing_folder(path: &Path) -> Result<(), String> {
             Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{}\"", path.display()))
                 .spawn()
-                .map_err(|e| format!("No se pudo abrir el Explorador para '{}': {e}", path.display()))?;
+                .map_err(|e| {
+                    format!(
+                        "No se pudo abrir el Explorador para '{}': {e}",
+                        path.display()
+                    )
+                })?;
             return Ok(());
         }
 
@@ -577,7 +646,10 @@ pub fn open_containing_folder(path: &Path) -> Result<(), String> {
             return Ok(());
         }
 
-        Err(format!("No se encontró la ruta o carpeta: {}", path.display()))
+        Err(format!(
+            "No se encontró la ruta o carpeta: {}",
+            path.display()
+        ))
     }
 
     #[cfg(not(windows))]

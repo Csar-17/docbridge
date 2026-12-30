@@ -1,3 +1,4 @@
+from runtime import progress
 import argparse
 import json
 import re
@@ -37,6 +38,7 @@ def extraer_tablas_a_xlsx(pdf_path: Path, xlsx_path: Path, una_hoja: bool = Fals
     with pymupdf.open(str(pdf_path)) as doc:
         total_paginas = len(doc)
         for idx, page in enumerate(doc):
+            progress(idx, len(doc), "Convirtiendo tablas")
             hoja = idx + 1
             try:
                 encontradas = page.find_tables().tables
@@ -69,6 +71,7 @@ def extraer_tablas_a_xlsx(pdf_path: Path, xlsx_path: Path, una_hoja: bool = Fals
                     row_num = inicio_fila + r_i
                     for c_i, val in enumerate(fila, start=1):
                         celda = ws.cell(row=row_num, column=c_i, value=val)
+                        celda.data_type = "s"
                         celda.alignment = alineacion
                         if r_i == 0:
                             celda.font = estilo_header_font

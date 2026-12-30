@@ -1,6 +1,5 @@
 import argparse
 import contextlib
-import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -10,34 +9,28 @@ if str(ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ENGINE_DIR))
 
 import office_a_pdf
-import pdf_a_docx
-import pdf_a_pptx
-import pdf_a_xlsx
-import pdf_tools
-
-
-def verificar_modulos() -> dict[str, bool]:
-    paquetes = ("pymupdf", "pdf2docx", "docx", "pptx", "openpyxl", "PIL", "win32com")
-    return {pkg: importlib.util.find_spec(pkg) is not None for pkg in paquetes}
+import capabilities
+import jobs
+import runtime
 
 
 def cmd_health(_args) -> dict:
-    mods = verificar_modulos()
-    motores = office_a_pdf.detectar_motores()
-    return {
-        "ok": True,
-        "python": sys.executable,
-        "python_version": sys.version.split()[0],
-        "modulos": mods,
-        "listo_pdf_core": mods["pymupdf"] and mods["PIL"],
-        "listo_docx": mods["pymupdf"] and mods["pdf2docx"] and mods["docx"],
-        "listo_pptx": mods["pymupdf"] and mods["pptx"] and mods["PIL"],
-        "listo_xlsx": mods["pymupdf"] and mods["openpyxl"],
-        "office": motores,
-    }
+    return capabilities.discover()
+
+
+def cmd_inspect(args) -> dict:
+    paths = args.inputs or json.load(sys.stdin)
+    rows = []
+    for value in paths:
+        try:
+            rows.append(jobs.inspect(Path(value)))
+        except OSError as exc:
+            rows.append(dict(path=value, format=capabilities.fmt(value), bytes=0, error=str(exc)))
+    return dict(ok=True, files=rows)
 
 
 def cmd_pdf_to_docx(args) -> dict:
+    import pdf_a_docx
     pdf_path = Path(args.pdf).expanduser().resolve()
     if not pdf_path.is_file():
         raise FileNotFoundError(f"No se encontró el archivo: {pdf_path}")
@@ -79,6 +72,7 @@ def cmd_pdf_to_docx(args) -> dict:
 
 
 def cmd_pdf_to_pptx(args) -> dict:
+    import pdf_a_pptx
     pdf_path = Path(args.pdf).expanduser().resolve()
     if not pdf_path.is_file():
         raise FileNotFoundError(f"No se encontró el archivo: {pdf_path}")
@@ -110,6 +104,7 @@ def cmd_pdf_to_pptx(args) -> dict:
 
 
 def cmd_pdf_to_xlsx(args) -> dict:
+    import pdf_a_xlsx
     pdf_path = Path(args.pdf).expanduser().resolve()
     if not pdf_path.is_file():
         raise FileNotFoundError(f"No se encontró el archivo: {pdf_path}")
@@ -169,14 +164,47 @@ def _configurar_utf8() -> None:
 
 
 def _ejecutar_pdf_tool(rest: list[str]) -> dict:
+    import pdf_tools
     tool_parser = pdf_tools.construir_parser()
     if rest and rest[0] == "--":
         rest = rest[1:]
     if not rest:
         raise ValueError("Debes indicar un subcomando de pdf_tools (ej. inspect, merge, split, compress).")
+    secret = None
+    if rest[0] in ("protect", "unlock") and "--password-stdin" in rest:
+        secret = json.load(sys.stdin)
+        rest[rest.index("--password-stdin")] = "--password="
     tool_ns = tool_parser.parse_args(rest)
+    if secret is not None:
+        tool_ns.password = secret["password"]
+        tool_ns.owner_password = secret.get("owner_password")
     with contextlib.redirect_stdout(sys.stderr):
-        return tool_ns.func(tool_ns)
+        if tool_ns.cmd == "inspect":
+            return tool_ns.func(tool_ns)
+        multiple = tool_ns.cmd == "to-images" or (
+            tool_ns.cmd == "split" and (tool_ns.por_pagina or tool_ns.cada))
+        return safe_command(tool_ns, multiple)
+
+
+def safe_command(args, multiple=False):
+    if not args.salida:
+        if args.cmd == "office-to-pdf":
+            args.salida = Path(args.entrada).with_suffix(".pdf")
+        else:
+            ext = args.cmd.split("-")[-1]
+            suffix = {"docx": "convertido", "pptx": "presentacion", "xlsx": "tablas"}[ext]
+            args.salida = Path(args.pdf).with_name(f"{Path(args.pdf).stem}_{suffix}.{ext}")
+    dest = Path(args.salida).expanduser().resolve()
+    folder = dest if multiple else dest.parent
+    with runtime.stage(folder) as tmp:
+        args.salida = str(Path(tmp) if multiple else Path(tmp) / dest.name)
+        result = args.func(args)
+        for key in ("salida", "reporte_path"):
+            if result.get(key):
+                result[key] = str(runtime.publish(Path(result[key]), folder))
+        if "salidas" in result:
+            result["salidas"] = [str(runtime.publish(Path(f), folder)) for f in result["salidas"]]
+        return result
 
 
 def cmd_pdf_tool(args) -> dict:
@@ -186,6 +214,8 @@ def cmd_pdf_tool(args) -> dict:
 def main() -> int:
     _configurar_utf8()
 
+    if sys.argv[1:2] == ["run"]:
+        return jobs.run()
     if len(sys.argv) >= 2 and sys.argv[1] == "pdf":
         try:
             res = _ejecutar_pdf_tool(sys.argv[2:])
@@ -205,6 +235,12 @@ def main() -> int:
 
     p = sub.add_parser("health", help="Verifica Python, librerías y motores Office/LibreOffice.")
     p.set_defaults(func=cmd_health)
+
+    sub.add_parser("capabilities").set_defaults(func=cmd_health)
+    p = sub.add_parser("inspect")
+    p.add_argument("inputs", nargs="*")
+    p.set_defaults(func=cmd_inspect)
+    sub.add_parser("run", help="Lee un trabajo JSON por stdin y emite eventos JSONL.")
 
     p = sub.add_parser("pdf-to-docx")
     p.add_argument("pdf")
@@ -237,7 +273,8 @@ def main() -> int:
 
     args = parser.parse_args()
     try:
-        res = args.func(args)
+        with contextlib.redirect_stdout(sys.stderr):
+            res = safe_command(args) if hasattr(args, "salida") else args.func(args)
         print(json.dumps(res, ensure_ascii=False))
         return 0
     except Exception as exc:

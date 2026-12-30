@@ -1,3 +1,4 @@
+from runtime import progress
 import argparse
 import collections
 import re
@@ -463,6 +464,7 @@ def main() -> int:
     print(f"1/3 Auditando PDF: {pdf_path.name} ...")
     res_pdf, alertas, notas = auditar_pdf(pdf_path)
 
+    progress(1, 3, "Convirtiendo a DOCX")
     print(f"2/3 Convirtiendo a DOCX: {docx_path.name} ...")
     kwargs: dict[str, object] = {}
     cv = Converter(str(pdf_path))
@@ -482,6 +484,7 @@ def main() -> int:
         ajustes = limpiar_vinetas_docx(docx_path)
         notas.append(f"Limpieza de viñetas: {ajustes} fragmento(s) ajustado(s) sin perder formato.")
 
+    progress(2, 3, "Verificando el DOCX")
     print("3/3 Verificando resultado en .docx ...")
     res_docx = auditar_docx(docx_path)
 

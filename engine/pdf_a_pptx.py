@@ -1,3 +1,4 @@
+from runtime import progress
 import argparse
 import io
 import math
@@ -510,6 +511,7 @@ def convertir_pdf_a_pptx(
         layout_vacio = prs.slide_layouts[6]
 
         for idx, page in enumerate(doc):
+            progress(idx, len(doc), "Convirtiendo diapositivas")
             num = idx + 1
             print(f"Procesando diapositiva {num}/{len(doc)}...", flush=True)
             rect = page.rect
